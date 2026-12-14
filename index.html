@@ -167,7 +167,7 @@
           <div class="flex flex-wrap items-center gap-2">
             <h1 class="text-lg sm:text-xl font-extrabold tracking-tight text-latte-900">Espresso Dial-in Lab</h1>
             <span class="px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider bg-amber-100 text-amber-800 border border-amber-300 rounded-full">Sage Barista Pro</span>
-            <span id="appVersionBadge" class="px-2.5 py-0.5 text-[11px] font-extrabold uppercase tracking-wider bg-emerald-100 text-emerald-900 border border-emerald-300 rounded-full mono shadow-sm">Version v3.0</span>
+            <span id="appVersionBadge" class="px-2.5 py-0.5 text-[11px] font-extrabold uppercase tracking-wider bg-emerald-100 text-emerald-900 border border-emerald-300 rounded-full mono shadow-sm">Version v3.0.1</span>
           </div>
           <p class="text-xs text-latte-600">Persönlicher Barista-Begleiter • Röstbar, Speicherstadt & illy Edition</p>
         </div>
@@ -1398,10 +1398,46 @@
   </script>
 
   <script>
-    const APP_VERSION = 'v3.0';
+    const APP_VERSION = 'v3.0.1';
     const STORAGE_KEY_DB = 'espresso_dialin_lab_db_v30';
     const STORAGE_KEY_SYNC = 'espresso_dialin_lab_sync_meta_v1';
     const STORAGE_KEY_DEVICE = 'espresso_dialin_lab_device_id';
+
+    // Exakte 5 Temperatur-Stufen (Balken) der Sage Barista Pro
+    const SAGE_TEMP_BARS = [
+      { bar: 1, temp: 90.0, label: '1/5 Balken (~90 °C)' },
+      { bar: 2, temp: 92.0, label: '2/5 Balken (~92 °C)' },
+      { bar: 3, temp: 93.0, label: '3/5 Balken (93 °C)' },
+      { bar: 4, temp: 94.0, label: '4/5 Balken (~94 °C)' },
+      { bar: 5, temp: 96.0, label: '5/5 Balken (~96 °C)' }
+    ];
+
+    function tempToNearestSageBar(tempC) {
+      const t = Number(tempC) || 93.0;
+      let best = SAGE_TEMP_BARS[2];
+      let minDiff = Math.abs(t - best.temp);
+      SAGE_TEMP_BARS.forEach(item => {
+        const diff = Math.abs(t - item.temp);
+        if (diff < minDiff) {
+          minDiff = diff;
+          best = item;
+        }
+      });
+      return best;
+    }
+
+    function getSageBarHint(tempC) {
+      return tempToNearestSageBar(tempC).label;
+    }
+
+    // Sanftere Alterungskurve (flacht ab Tag 12 ab, damit ältere Bohnen nicht zu fein berechnet werden)
+    function computeAgingOffset(profile, daysOpenOverride) {
+      const days = typeof daysOpenOverride === 'number' ? daysOpenOverride : (profile.daysOpen || 0);
+      const ratePerWeek = profile.agingRatePerWeek || 0.45;
+      const effectiveDays = days <= 12 ? days : 12 + (days - 12) * 0.35;
+      const rawOffset = -(effectiveDays / 7.0) * ratePerWeek;
+      return Number(rawOffset.toFixed(1));
+    }
 
     // Fest hinterlegte Firebase-Verbindung für automatischen Live-Sync auf allen Geräten
     const DEFAULT_HOUSEHOLD_CODE = 'KAEFFKEN-FAMILIE';
@@ -1522,6 +1558,36 @@
         const safeRoom = await window.FirebaseCloudBridge.initConnection(cfgObj, roomRaw, 'push');
         localStorage.setItem(STORAGE_KEY_SYNC, JSON.stringify({ roomCode: safeRoom, config: cfgObj }));
         closeCloudSyncModal();
+        showToast(`☁️ Verbunden & aktuellen Stand in "${safeRoom}" hochgeladen!`, 'emerald');
+      } catch (err) {
+        showToast('Verbindungsfehler: ' + (err.message || 'Bitte Config prüfen.'), 'red');
+      }
+    }
+
+    async function connectAndPullFromCloud() {
+      try {
+        const roomRaw = document.getElementById('syncRoomCodeInput').value;
+        const cfgRaw = document.getElementById('syncFirebaseConfigInput').value;
+        const cfgObj = window.FirebaseCloudBridge.parseConfigString(cfgRaw);
+        const safeRoom = await window.FirebaseCloudBridge.initConnection(cfgObj, roomRaw, 'pull');
+        localStorage.setItem(STORAGE_KEY_SYNC, JSON.stringify({ roomCode: safeRoom, config: cfgObj }));
+        closeCloudSyncModal();
+        showToast(`☁️ Verbunden & Cloud-Stand aus "${safeRoom}" geladen!`, 'emerald');
+      } catch (err) {
+        showToast('Verbindungsfehler: ' + (err.message || 'Bitte Config prüfen.'), 'red');
+      }
+    }
+
+    async function disconnectCloudSync() {
+      if (window.FirebaseCloudBridge) {
+        await window.FirebaseCloudBridge.disconnect();
+      }
+      localStorage.removeItem(STORAGE_KEY_SYNC);
+      updateSyncStatusUI('local');
+      closeCloudSyncModal();
+      showToast('Cloud-Sync getrennt. App arbeitet jetzt wieder lokal.', 'amber');
+    }
+
     // Alle 12 persönlichen Profile aus deinem aktuellen Backup (Stand 14.12.2026)
     const DEFAULT_PROFILES = [
       {
@@ -2029,46 +2095,6 @@
       }
     };
     window.getAppStateRef = () => appState;
-
-    window.applyRemoteCloudState = function(remotePayload) {
-      if (!remotePayload || !Array.isArray(remotePayload.profiles) || remotePayload.profiles.length === 0) return;
-      const keepCurrentMode = appState.appMode; // Keep Barista vs. Easy Mode per phone!
-      appState = {
-        ...remotePayload,
-        appMode: keepCurrentMode
-      };
-      try {
-        localStorage.setItem(STORAGE_KEY_DB, JSON.stringify(appState));
-      } catch (e) {}
-
-      const found = getActiveProfile();
-      if (found) {
-        const recGrind = computeRecommendedGrindToday(found, found.daysOpen);
-        const snappedTemp = tempToNearestSageBar(found.temp).temp;
-        document.getElementById('simGrind').value = recGrind;
-        document.getElementById('simDaysOpen').value = found.daysOpen ?? 1;
-        document.getElementById('simDoseIn').value = found.doseIn;
-        document.getElementById('simYieldOut').value = found.yieldOut;
-        document.getElementById('simTemp').value = snappedTemp;
-        document.getElementById('simPressure').value = found.pressure || 9.0;
-        renderSageTempBarButtons(snappedTemp);
-      }
-
-      renderProfileCards();
-      renderDatabaseTable();
-      renderShotHistory();
-      updateSimulation();
-      renderLearningCurveChart();
-      renderEasyModeView();
-      showToast('☁️ Live-Update vom anderen Handy empfangen!', 'emerald');
-    };
-      toast.className = `pointer-events-auto px-4 py-3 rounded-xl border-2 shadow-xl text-xs font-bold flex items-center justify-between gap-3 transition-all duration-300 ${colorMap[type] || colorMap.amber}`;
-      toast.innerHTML = `<span>${message}</span><button onclick="this.parentElement.remove()" class="text-latte-500 hover:text-latte-900">✕</button>`;
-      container.appendChild(toast);
-      setTimeout(() => {
-        if (toast.parentElement) toast.remove();
-      }, 4200);
-    }
 
     let pendingConfirmCallback = null;
     function openConfirmModal(title, message, onConfirm) {
